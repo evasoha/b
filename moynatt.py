@@ -1,23 +1,30 @@
 
 #!/usr/bin/env python3
+"""
+AynaOTT Live TV Scraper
+Free + Paid Channel Metadata
+M3U + JSON Generator
+"""
 
+import urllib.request
 import json
 import time
-import urllib.request
-import urllib.error
+import sys
 from pathlib import Path
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+# Configuration
 BASE_URL = "https://web.aynaott.com"
-
 TENANT_ID = "019dd92f-107c-7056-9e79-e5233f6e51d9"
 
 MAX_WORKERS = 10
 TIMEOUT = 20
 RETRIES = 3
 
-OUTPUT = Path("output/moynatt.m3u")
+OUTPUT_DIR = Path(__file__).parent / "output"
+M3U_FILE = OUTPUT_DIR / "moynatt.m3u"
+JSON_FILE = OUTPUT_DIR / "aynaott_live.json"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -26,12 +33,17 @@ HEADERS = {
 }
 
 
-def api_get(url):
-    for attempt in range(RETRIES):
+def timestamp():
+    return datetime.now(timezone.utc).strftime(
+        "%Y-%m-%d %H:%M:%S UTC"
+    )
+
+
+def fetch_json(url):
+    for attempt in range(1, RETRIES + 1):
         try:
             req = urllib.request.Request(
-                url,
-                headers=HEADERS
+                url, headers=HEADERS
             )
 
             with urllib.request.urlopen(
@@ -42,13 +54,14 @@ def api_get(url):
                 )
 
         except Exception as error:
-            print(f"API retry {attempt + 1}: {error}")
-            time.sleep(2 * (attempt + 1))
+            print(f"Retry {attempt}: {error}")
+            if attempt < RETRIES:
+                time.sleep(attempt * 2)
 
     return None
 
 
-def get_channels():
+def get_all_channels():
     channels = {}
     page = 1
 
@@ -58,11 +71,13 @@ def get_channels():
             f"?type=live-tvs&per_page=100&page={page}"
         )
 
-        data = api_get(url)
+        data = fetch_json(url)
 
         if data is None:
             if page == 1:
-                raise RuntimeError("AynaOTT catalog API failed")
+                raise RuntimeError(
+                    "AynaOTT catalog API failed"
+                )
             break
 
         records = data.get("records", [])
@@ -70,13 +85,16 @@ def get_channels():
         if not records:
             break
 
-        for channel in records:
-            slug = channel.get("slug")
+        for ch in records:
+            slug = ch.get("slug")
 
-            # Only publicly marked free channels
-            access = channel.get("access") or {}
-            if slug and access.get("level", "free") == "free":
-                channels[slug] = channel
+            if slug:
+                channels[slug] = ch
+
+        print(
+            f"[{timestamp()}] Page {page}: "
+            f"{len(records)} channels"
+        )
 
         if len(records) < 100:
             break
@@ -86,43 +104,9 @@ def get_channels():
     return channels
 
 
-def get_stream(item):
-    slug, channel = item
-
-    url = f"{BASE_URL}/api/v5/browse/live-tvs/{slug}"
-    data = api_get(url)
-
-    if not data:
-        return None
-
-    record = data.get("record", data)
-
-    # Do not include subscription-only channels
-    access = record.get("access") or channel.get("access") or {}
-
-    if access.get("level", "free") != "free":
-        return None
-
-    stream = record.get("stream") or {}
-
-    stream_url = (
-        stream.get("url", "")
-        if isinstance(stream, dict)
-        else ""
-    )
-
-    if not stream_url:
-        for key in ("stream_url", "hls", "m3u8"):
-            value = record.get(key)
-            if isinstance(value, str) and value:
-                stream_url = value
-                break
-
-    if not stream_url:
-        return None
-
-    if not stream_url.startswith("https://"):
-        return None
+def fetch_channel(slug, channel):
+    title = channel.get("title", "Unknown")
+    ch_id = channel.get("id", "")
 
     images = channel.get("images") or {}
     logo = images.get("thumbnail_url", "")
@@ -130,95 +114,247 @@ def get_stream(item):
     if logo and logo.startswith("/"):
         logo = BASE_URL + logo
 
+    access = channel.get("access") or {}
+    access_level = access.get("level", "unknown")
+
+    description = channel.get("description", "")
+
+    url = f"{BASE_URL}/api/v5/browse/live-tvs/{slug}"
+    data = fetch_json(url)
+
+    if not data:
+        # Keep catalog metadata even if details are unavailable.
+        return {
+            "id": ch_id,
+            "slug": slug,
+            "title": title,
+            "description": description,
+            "logo": logo,
+            "stream_url": "",
+            "access_level": access_level,
+            "categories": [],
+            "nav_path": f"{BASE_URL}/live-tvs/{slug}"
+        }
+
+    record = data.get("record", data)
+
+    # Use the actual access level returned by the API.
+    detail_access = record.get("access") or {}
+    access_level = detail_access.get(
+        "level", access_level
+    )
+
+    stream = record.get("stream") or {}
+    stream_url = ""
+
+    if isinstance(stream, dict):
+        stream_url = stream.get("url", "")
+
+    if not stream_url:
+        for key in ("stream_url", "hls", "m3u8", "dash", "mpd"):
+            value = record.get(key)
+            if isinstance(value, str) and value:
+                stream_url = value
+                break
+
     taxonomies = record.get("taxonomies") or {}
     categories = taxonomies.get("category", [])
 
     category_names = [
-        c.get("title", "")
-        for c in categories
-        if isinstance(c, dict) and c.get("title")
+        item.get("title", "")
+        for item in categories
+        if isinstance(item, dict) and item.get("title")
     ]
 
     return {
-        "title": channel.get("title", "Unknown"),
-        "id": channel.get("id", ""),
+        "id": ch_id,
+        "slug": slug,
+        "title": title,
+        "description": description,
         "logo": logo,
-        "category": ", ".join(category_names) or "Live TV",
-        "url": stream_url
+        "stream_url": stream_url,
+        "access_level": access_level,
+        "categories": category_names,
+        "nav_path": f"{BASE_URL}/live-tvs/{slug}"
     }
+
+
+def scrape_all():
+    print(f"[{timestamp()}] Starting AynaOTT scraper")
+
+    channels = get_all_channels()
+
+    print(
+        f"[{timestamp()}] "
+        f"Found {len(channels)} channels"
+    )
+
+    if not channels:
+        raise RuntimeError("No channels found")
+
+    results = []
+
+    with ThreadPoolExecutor(
+        max_workers=MAX_WORKERS
+    ) as executor:
+
+        futures = {
+            executor.submit(
+                fetch_channel, slug, channel
+            ): slug
+            for slug, channel in channels.items()
+        }
+
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+
+                if result:
+                    results.append(result)
+
+            except Exception as error:
+                print(f"Channel error: {error}")
+
+    if not results:
+        raise RuntimeError("No channel metadata retrieved")
+
+    return results
 
 
 def generate_m3u(channels):
     lines = [
         "#EXTM3U",
-        f"# Updated: {datetime.now(timezone.utc).isoformat()}",
+        f"# Generated: {timestamp()}",
+        "# Source: AynaOTT API",
         f"# Total Channels: {len(channels)}",
         ""
     ]
 
-    for ch in sorted(channels, key=lambda x: x["title"].lower()):
+    for ch in sorted(
+        channels,
+        key=lambda item: item["title"].lower()
+    ):
         title = ch["title"].replace('"', "'")
         logo = ch["logo"].replace('"', "%22")
-        category = ch["category"].replace('"', "'")
+
+        categories = ch["categories"]
+        group = ", ".join(categories) if categories else "Live TV"
+        group = group.replace('"', "'")
+
+        tag = (
+            " [PAID]"
+            if ch["access_level"] == "subscription"
+            else ""
+        )
 
         lines.append(
             f'#EXTINF:-1 tvg-id="{ch["id"]}" '
             f'tvg-name="{title}" '
             f'tvg-logo="{logo}" '
-            f'group-title="{category}",{title}'
+            f'group-title="{group}",'
+            f'{title}{tag}'
         )
 
-        lines.append(ch["url"])
+        # Only include a stream URL returned by the API.
+        if ch["stream_url"]:
+            lines.append(ch["stream_url"])
+
         lines.append("")
 
     return "\n".join(lines)
 
 
+def generate_json(channels):
+    free_count = sum(
+        1 for ch in channels
+        if ch["access_level"] == "free"
+    )
+
+    paid_count = sum(
+        1 for ch in channels
+        if ch["access_level"] == "subscription"
+    )
+
+    categories = sorted({
+        category
+        for ch in channels
+        for category in ch["categories"]
+    })
+
+    data = {
+        "metadata": {
+            "title": "AynaOTT Live TV",
+            "version": "2.0.0",
+            "source": BASE_URL,
+            "generated_at": timestamp(),
+            "license": "MIT"
+        },
+        "stats": {
+            "total_channels": len(channels),
+            "free_channels": free_count,
+            "paid_channels": paid_count,
+            "total_categories": len(categories),
+            "categories": categories
+        },
+        "channels": channels
+    }
+
+    return json.dumps(
+        data,
+        indent=2,
+        ensure_ascii=False
+    )
+
+
+def save_outputs(channels):
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    m3u = generate_m3u(channels)
+    json_data = generate_json(channels)
+
+    temp_m3u = M3U_FILE.with_suffix(".tmp")
+    temp_json = JSON_FILE.with_suffix(".tmp")
+
+    temp_m3u.write_text(m3u, encoding="utf-8")
+    temp_json.write_text(json_data, encoding="utf-8")
+
+    temp_m3u.replace(M3U_FILE)
+    temp_json.replace(JSON_FILE)
+
+    print(f"[{timestamp()}] M3U saved: {M3U_FILE}")
+    print(f"[{timestamp()}] JSON saved: {JSON_FILE}")
+
+
 def main():
-    print("=" * 45)
-    print("       AynaOTT API Auto Scraper")
-    print("=" * 45)
+    print("=" * 55)
+    print("       AynaOTT Live TV Scraper v2.0.0")
+    print("       Free + Paid Channel Metadata")
+    print("=" * 55)
 
-    channels = get_channels()
+    start = time.time()
 
-    print(f"Free channels found: {len(channels)}")
+    channels = scrape_all()
 
-    if not channels:
-        raise RuntimeError("No free channels found")
+    save_outputs(channels)
 
-    results = []
+    free = sum(
+        1 for ch in channels
+        if ch["access_level"] == "free"
+    )
 
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = [
-            pool.submit(get_stream, item)
-            for item in channels.items()
-        ]
+    paid = sum(
+        1 for ch in channels
+        if ch["access_level"] == "subscription"
+    )
 
-        for future in as_completed(futures):
-            try:
-                result = future.result()
-                if result:
-                    results.append(result)
-            except Exception as error:
-                print(f"Channel error: {error}")
-
-    if not results:
-        raise RuntimeError(
-            "No authorized free streams returned by API"
-        )
-
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-
-    content = generate_m3u(results)
-
-    temp_file = OUTPUT.with_suffix(".tmp")
-    temp_file.write_text(content, encoding="utf-8")
-    temp_file.replace(OUTPUT)
-
-    print("=" * 45)
-    print(f"Successfully saved: {len(results)} channels")
-    print(f"Output: {OUTPUT}")
-    print("=" * 45)
+    print()
+    print(f"Total channels: {len(channels)}")
+    print(f"Free channels: {free}")
+    print(f"Paid channels: {paid}")
+    print(f"Completed in: {time.time() - start:.1f}s")
 
 
 if __name__ == "__main__":
