@@ -24,7 +24,7 @@ jobs:
           python-version: '3.11'
 
       - name: Run Playlist Updater
-        run: python scrape.py
+        run: python moynatt.py
 
       - name: Commit and Push Changes
         run: |
