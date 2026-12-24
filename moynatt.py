@@ -41,22 +41,10 @@ def get_json(url):
     for attempt in range(1, MAX_RETRIES + 1):
 
         try:
-            response = session.get(
-                url,
-                timeout=30
-            )
-
-            print(f"HTTP Status: {response.status_code}")
-
+            response = session.get(url, timeout=30)
             response.raise_for_status()
 
-            data = response.json()
-
-            if not isinstance(data, (dict, list)):
-                print("Unexpected API response type")
-                return None
-
-            return data
+            return response.json()
 
         except requests.RequestException as error:
 
@@ -67,7 +55,6 @@ def get_json(url):
         except ValueError:
 
             print("Invalid JSON response")
-            print(response.text[:2000])
             return None
 
         if attempt < MAX_RETRIES:
@@ -76,40 +63,46 @@ def get_json(url):
     return None
 
 
-def extract_items(data):
+def find_channels(data):
 
     if isinstance(data, list):
-        return data
 
-    if not isinstance(data, dict):
-        return []
+        if data and all(isinstance(x, dict) for x in data):
+            if any(x.get("slug") for x in data):
+                return data
 
-    current = data
+        for value in data:
+            result = find_channels(value)
 
-    for _ in range(4):
+            if result:
+                return result
 
-        if isinstance(current, list):
-            return current
+    elif isinstance(data, dict):
 
-        if not isinstance(current, dict):
-            break
-
-        found = False
+        if (
+            data.get("type") == "live-tvs"
+            and data.get("slug")
+        ):
+            return [data]
 
         for key in ("data", "contents", "items", "results"):
 
-            value = current.get(key)
+            if key in data:
+                result = find_channels(data[key])
 
-            if isinstance(value, list):
-                return value
+                if result:
+                    return result
 
-            if isinstance(value, dict):
-                current = value
-                found = True
-                break
+        for key, value in data.items():
 
-        if not found:
-            break
+            if key in ("data", "contents", "items", "results"):
+                continue
+
+            if isinstance(value, (dict, list)):
+                result = find_channels(value)
+
+                if result:
+                    return result
 
     return []
 
@@ -126,7 +119,7 @@ def get_catalog():
             f"?type=live-tvs&per_page=100&page={page}"
         )
 
-        print(f"\nFetching catalog page: {page}")
+        print(f"Fetching catalog page {page}")
 
         data = get_json(url)
 
@@ -135,30 +128,27 @@ def get_catalog():
                 f"Catalog API failed on page {page}"
             )
 
-        items = extract_items(data)
+        items = find_channels(data)
 
         if not items:
 
-            print("No catalog items found.")
-
             if page == 1:
-                print("API response:")
+                print("API response preview:")
                 print(
                     json.dumps(
                         data,
                         ensure_ascii=False,
                         indent=2
-                    )[:4000]
+                    )[:5000]
                 )
 
                 raise RuntimeError(
-                    "API returned zero channels. "
-                    "Old output files preserved."
+                    "No Live TV channels found in API response"
                 )
 
             break
 
-        print(f"Page {page}: {len(items)} channels")
+        print(f"Page {page}: {len(items)} channels found")
 
         channels.extend(items)
 
@@ -207,6 +197,26 @@ def extract_stream(details):
     return ""
 
 
+def extract_logo(details, item):
+
+    images = details.get("images") or {}
+
+    if not isinstance(images, dict):
+        images = {}
+
+    return (
+        details.get("logo")
+        or images.get("thumbnail_url")
+        or images.get("poster_url")
+        or images.get("thumbnail")
+        or images.get("poster")
+        or details.get("thumbnail")
+        or item.get("logo")
+        or item.get("thumbnail")
+        or ""
+    )
+
+
 def collect_channels():
 
     catalog = get_catalog()
@@ -215,8 +225,6 @@ def collect_channels():
     seen = set()
     failed = []
 
-    print(f"\nTotal catalog items: {len(catalog)}")
-
     for index, item in enumerate(catalog, 1):
 
         if not isinstance(item, dict):
@@ -224,24 +232,17 @@ def collect_channels():
 
         slug = item.get("slug")
 
-        if not slug:
-            continue
-
-        if slug in seen:
+        if not slug or slug in seen:
             continue
 
         print(
-            f"\n[{index}/{len(catalog)}] Fetching: {slug}"
+            f"\n[{index}/{len(catalog)}] {slug}"
         )
 
         details = get_channel_details(slug)
 
         if details is None:
-
             failed.append(slug)
-
-            print(f"Details unavailable: {slug}")
-
             continue
 
         title = (
@@ -256,51 +257,59 @@ def collect_channels():
             or slug
         )
 
-        logo = (
-            details.get("logo")
-            or details.get("thumbnail")
-            or item.get("logo")
-            or item.get("thumbnail")
-            or ""
-        )
+        logo = extract_logo(details, item)
 
-        access_level = (
-            details.get("access_level")
-            or item.get("access_level")
-            or ""
-        )
+        access = details.get("access") or {}
+
+        if isinstance(access, dict):
+            access_level = (
+                access.get("level")
+                or details.get("access_level")
+                or item.get("access_level")
+                or ""
+            )
+        else:
+            access_level = (
+                details.get("access_level")
+                or item.get("access_level")
+                or ""
+            )
 
         stream_url = extract_stream(details)
 
-        channel = {
+        channels.append({
             "id": str(channel_id),
             "slug": str(slug),
             "title": str(title),
             "logo": str(logo),
             "access_level": str(access_level),
             "stream_url": str(stream_url),
-        }
+        })
 
-        channels.append(channel)
         seen.add(slug)
 
         print(f"Added: {title}")
 
         if not stream_url:
-            print(f"Warning: Stream URL missing for {title}")
+            print(f"Stream URL missing: {title}")
 
         time.sleep(DELAY)
 
-    print("\nCollection summary:")
-    print(f"Successful: {len(channels)}")
+    print("\nCollection summary")
+    print(f"Collected: {len(channels)}")
     print(f"Failed details: {len(failed)}")
 
     if failed:
-        print("Failed slugs:", ", ".join(failed[:30]))
+        print("Failed slugs:", failed[:30])
+
+        raise RuntimeError(
+            "Some channel details failed. "
+            "Old output files preserved."
+        )
 
     if not channels:
         raise RuntimeError(
-            "No channels collected. Old output files preserved."
+            "No channels found. Old files preserved."
         )
 
     return channels
@@ -357,18 +366,10 @@ def save_files(channels):
 
     try:
 
-        with open(
-            temp_m3u,
-            "w",
-            encoding="utf-8"
-        ) as file:
+        with open(temp_m3u, "w", encoding="utf-8") as file:
             file.write(m3u_data)
 
-        with open(
-            temp_json,
-            "w",
-            encoding="utf-8"
-        ) as file:
+        with open(temp_json, "w", encoding="utf-8") as file:
             file.write(json_data)
 
         os.replace(temp_json, JSON_FILE)
@@ -381,17 +382,15 @@ def save_files(channels):
             if os.path.exists(path):
                 os.remove(path)
 
-    print(f"\nM3U saved: {M3U_FILE}")
+    print(f"M3U saved: {M3U_FILE}")
     print(f"JSON saved: {JSON_FILE}")
 
 
 def main():
 
     print("=" * 50)
-    print("          AYNAOTT LIVE TV SCRAPER")
+    print("       AYNAOTT LIVE TV SCRAPER")
     print("=" * 50)
-
-    print("Starting catalog collection...")
 
     channels = collect_channels()
 
@@ -400,9 +399,8 @@ def main():
     print("=" * 50)
     print(f"Total Channels: {len(channels)}")
     print("Group Title: ♥️AYNA♥️")
+    print("Original Logo: Enabled")
     print("PAID suffix: Disabled")
-    print("Original Logo: Preserved")
-    print("Auto Update: Enabled")
     print("Update completed!")
     print("=" * 50)
 
@@ -415,5 +413,4 @@ if __name__ == "__main__":
     except Exception as error:
 
         print(f"\nUPDATE FAILED: {error}")
-
         raise
