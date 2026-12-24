@@ -1,5 +1,5 @@
 
-name: AynaOTT API Auto Update
+name: AynaOTT Live TV Auto Update
 
 on:
   schedule:
@@ -12,7 +12,7 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout Repository
@@ -23,7 +23,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Run AynaOTT API Scraper
+      - name: Run AynaOTT Scraper
         run: python moynatt.py
 
       - name: Commit and Push
@@ -31,10 +31,10 @@ jobs:
           git config user.name "GitHub Actions"
           git config user.email "action@github.com"
 
-          git add output/moynatt.m3u
+          git add output/
 
           if ! git diff --cached --quiet; then
-            git commit -m "AynaOTT API Auto Update"
+            git commit -m "AynaOTT Auto Update"
             git push
           else
             echo "No changes found"
