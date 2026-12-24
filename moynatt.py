@@ -1,83 +1,225 @@
 
 #!/usr/bin/env python3
 
+import json
+import time
 import urllib.request
-import os
-import sys
-import tempfile
+import urllib.error
 from pathlib import Path
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-# Configuration
-SOURCE_URL = (
-    "https://raw.githubusercontent.com/"
-    "evasoha/b/refs/heads/main/moynatt.m3u"
-)
+BASE_URL = "https://web.aynaott.com"
 
-OUTPUT_DIR = Path("output")
-OUTPUT_FILE = OUTPUT_DIR / "moynatt.m3u"
+TENANT_ID = "019dd92f-107c-7056-9e79-e5233f6e51d9"
 
-USER_AGENT = "Mozilla/5.0"
-TIMEOUT = 30
+MAX_WORKERS = 10
+TIMEOUT = 20
+RETRIES = 3
+
+OUTPUT = Path("output/moynatt.m3u")
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "application/json",
+    "X-Tenant-Id": TENANT_ID
+}
 
 
-def download_playlist():
-    print("Starting Moyna M3U updater...")
+def api_get(url):
+    for attempt in range(RETRIES):
+        try:
+            req = urllib.request.Request(
+                url,
+                headers=HEADERS
+            )
 
-    request = urllib.request.Request(
-        SOURCE_URL,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "*/*"
-        }
-    )
+            with urllib.request.urlopen(
+                req, timeout=TIMEOUT
+            ) as response:
+                return json.loads(
+                    response.read().decode("utf-8")
+                )
 
-    try:
-        with urllib.request.urlopen(
-            request, timeout=TIMEOUT
-        ) as response:
-            content = response.read()
+        except Exception as error:
+            print(f"API retry {attempt + 1}: {error}")
+            time.sleep(2 * (attempt + 1))
 
-        if not content:
-            raise ValueError("Playlist is empty")
+    return None
 
-        text = content.decode("utf-8-sig")
 
-        if not text.lstrip().startswith("#EXTM3U"):
-            raise ValueError("Invalid M3U playlist")
+def get_channels():
+    channels = {}
+    page = 1
 
-        channels = text.count("#EXTINF:")
-
-        if channels == 0:
-            raise ValueError("No channels found")
-
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-        # Write atomically to avoid leaving a partial file
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=OUTPUT_DIR,
-            delete=False
-        ) as temp:
-            temp.write(text)
-            temp_path = Path(temp.name)
-
-        temp_path.replace(OUTPUT_FILE)
-
-        now = datetime.now(timezone.utc).strftime(
-            "%Y-%m-%d %H:%M:%S UTC"
+    while page <= 100:
+        url = (
+            f"{BASE_URL}/api/v5/catalog/contents"
+            f"?type=live-tvs&per_page=100&page={page}"
         )
 
-        print("Update successful!")
-        print(f"Time: {now}")
-        print(f"Channels: {channels}")
-        print(f"File: {OUTPUT_FILE}")
+        data = api_get(url)
 
-    except Exception as error:
-        print(f"Update failed: {error}")
-        sys.exit(1)
+        if data is None:
+            if page == 1:
+                raise RuntimeError("AynaOTT catalog API failed")
+            break
+
+        records = data.get("records", [])
+
+        if not records:
+            break
+
+        for channel in records:
+            slug = channel.get("slug")
+
+            # Only publicly marked free channels
+            access = channel.get("access") or {}
+            if slug and access.get("level", "free") == "free":
+                channels[slug] = channel
+
+        if len(records) < 100:
+            break
+
+        page += 1
+
+    return channels
+
+
+def get_stream(item):
+    slug, channel = item
+
+    url = f"{BASE_URL}/api/v5/browse/live-tvs/{slug}"
+    data = api_get(url)
+
+    if not data:
+        return None
+
+    record = data.get("record", data)
+
+    # Do not include subscription-only channels
+    access = record.get("access") or channel.get("access") or {}
+
+    if access.get("level", "free") != "free":
+        return None
+
+    stream = record.get("stream") or {}
+
+    stream_url = (
+        stream.get("url", "")
+        if isinstance(stream, dict)
+        else ""
+    )
+
+    if not stream_url:
+        for key in ("stream_url", "hls", "m3u8"):
+            value = record.get(key)
+            if isinstance(value, str) and value:
+                stream_url = value
+                break
+
+    if not stream_url:
+        return None
+
+    if not stream_url.startswith("https://"):
+        return None
+
+    images = channel.get("images") or {}
+    logo = images.get("thumbnail_url", "")
+
+    if logo and logo.startswith("/"):
+        logo = BASE_URL + logo
+
+    taxonomies = record.get("taxonomies") or {}
+    categories = taxonomies.get("category", [])
+
+    category_names = [
+        c.get("title", "")
+        for c in categories
+        if isinstance(c, dict) and c.get("title")
+    ]
+
+    return {
+        "title": channel.get("title", "Unknown"),
+        "id": channel.get("id", ""),
+        "logo": logo,
+        "category": ", ".join(category_names) or "Live TV",
+        "url": stream_url
+    }
+
+
+def generate_m3u(channels):
+    lines = [
+        "#EXTM3U",
+        f"# Updated: {datetime.now(timezone.utc).isoformat()}",
+        f"# Total Channels: {len(channels)}",
+        ""
+    ]
+
+    for ch in sorted(channels, key=lambda x: x["title"].lower()):
+        title = ch["title"].replace('"', "'")
+        logo = ch["logo"].replace('"', "%22")
+        category = ch["category"].replace('"', "'")
+
+        lines.append(
+            f'#EXTINF:-1 tvg-id="{ch["id"]}" '
+            f'tvg-name="{title}" '
+            f'tvg-logo="{logo}" '
+            f'group-title="{category}",{title}'
+        )
+
+        lines.append(ch["url"])
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def main():
+    print("=" * 45)
+    print("       AynaOTT API Auto Scraper")
+    print("=" * 45)
+
+    channels = get_channels()
+
+    print(f"Free channels found: {len(channels)}")
+
+    if not channels:
+        raise RuntimeError("No free channels found")
+
+    results = []
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = [
+            pool.submit(get_stream, item)
+            for item in channels.items()
+        ]
+
+        for future in as_completed(futures):
+            try:
+                result = future.result()
+                if result:
+                    results.append(result)
+            except Exception as error:
+                print(f"Channel error: {error}")
+
+    if not results:
+        raise RuntimeError(
+            "No authorized free streams returned by API"
+        )
+
+    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+
+    content = generate_m3u(results)
+
+    temp_file = OUTPUT.with_suffix(".tmp")
+    temp_file.write_text(content, encoding="utf-8")
+    temp_file.replace(OUTPUT)
+
+    print("=" * 45)
+    print(f"Successfully saved: {len(results)} channels")
+    print(f"Output: {OUTPUT}")
+    print("=" * 45)
 
 
 if __name__ == "__main__":
-    download_playlist()
+    main()
