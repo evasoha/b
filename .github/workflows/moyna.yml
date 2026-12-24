@@ -1,5 +1,5 @@
 
-name: Moyna M3U Auto Update
+name: AynaOTT API Auto Update
 
 on:
   schedule:
@@ -12,7 +12,7 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Checkout Repository
@@ -23,10 +23,10 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Run Playlist Updater
+      - name: Run AynaOTT API Scraper
         run: python moynatt.py
 
-      - name: Commit and Push Changes
+      - name: Commit and Push
         run: |
           git config user.name "GitHub Actions"
           git config user.email "action@github.com"
@@ -34,7 +34,7 @@ jobs:
           git add output/moynatt.m3u
 
           if ! git diff --cached --quiet; then
-            git commit -m "Auto Update Moyna M3U"
+            git commit -m "AynaOTT API Auto Update"
             git push
           else
             echo "No changes found"
