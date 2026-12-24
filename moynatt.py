@@ -37,30 +37,96 @@ def timestamp():
 
 
 def get_json(url):
-    for attempt in range(MAX_RETRIES):
-        try:
-            response = session.get(url, timeout=30)
-            response.raise_for_status()
-            return response.json()
 
-        except (requests.RequestException, ValueError) as error:
-            print(
-                f"Request failed ({attempt + 1}/{MAX_RETRIES}): {error}"
+    for attempt in range(1, MAX_RETRIES + 1):
+
+        try:
+            response = session.get(
+                url,
+                timeout=30
             )
+
+            print(f"HTTP Status: {response.status_code}")
+
+            response.raise_for_status()
+
+            data = response.json()
+
+            if not isinstance(data, (dict, list)):
+                print("Unexpected API response type")
+                return None
+
+            return data
+
+        except requests.RequestException as error:
+
+            print(
+                f"Request error ({attempt}/{MAX_RETRIES}): {error}"
+            )
+
+        except ValueError:
+
+            print("Invalid JSON response")
+            print(response.text[:2000])
+            return None
+
+        if attempt < MAX_RETRIES:
             time.sleep(2)
 
     return None
 
 
+def extract_items(data):
+
+    if isinstance(data, list):
+        return data
+
+    if not isinstance(data, dict):
+        return []
+
+    current = data
+
+    for _ in range(4):
+
+        if isinstance(current, list):
+            return current
+
+        if not isinstance(current, dict):
+            break
+
+        found = False
+
+        for key in ("data", "contents", "items", "results"):
+
+            value = current.get(key)
+
+            if isinstance(value, list):
+                return value
+
+            if isinstance(value, dict):
+                current = value
+                found = True
+                break
+
+        if not found:
+            break
+
+    return []
+
+
 def get_catalog():
+
     channels = []
     page = 1
 
     while True:
+
         url = (
             f"{BASE_URL}/api/v5/catalog/contents"
             f"?type=live-tvs&per_page=100&page={page}"
         )
+
+        print(f"\nFetching catalog page: {page}")
 
         data = get_json(url)
 
@@ -69,20 +135,32 @@ def get_catalog():
                 f"Catalog API failed on page {page}"
             )
 
-        items = data.get("data", [])
-
-        if isinstance(items, dict):
-            items = items.get("data", [])
-
-        if not isinstance(items, list):
-            raise RuntimeError("Invalid catalog response")
+        items = extract_items(data)
 
         if not items:
+
+            print("No catalog items found.")
+
+            if page == 1:
+                print("API response:")
+                print(
+                    json.dumps(
+                        data,
+                        ensure_ascii=False,
+                        indent=2
+                    )[:4000]
+                )
+
+                raise RuntimeError(
+                    "API returned zero channels. "
+                    "Old output files preserved."
+                )
+
             break
 
-        channels.extend(items)
-
         print(f"Page {page}: {len(items)} channels")
+
+        channels.extend(items)
 
         if len(items) < 100:
             break
@@ -94,17 +172,22 @@ def get_catalog():
 
 
 def get_channel_details(slug):
-    url = f"{BASE_URL}/api/v5/browse/live-tvs/{slug}"
+
+    url = (
+        f"{BASE_URL}/api/v5/browse/live-tvs/{slug}"
+    )
 
     data = get_json(url)
 
     if data is None:
         return None
 
-    result = data.get("data", data)
+    result = data.get("data", data) if isinstance(data, dict) else data
 
     if isinstance(result, dict):
+
         nested = result.get("data")
+
         if isinstance(nested, dict):
             result = nested
 
@@ -112,6 +195,7 @@ def get_channel_details(slug):
 
 
 def extract_stream(details):
+
     stream = details.get("stream") or {}
 
     if isinstance(stream, dict):
@@ -126,22 +210,38 @@ def extract_stream(details):
 def collect_channels():
 
     catalog = get_catalog()
+
     channels = []
     seen = set()
     failed = []
 
-    for item in catalog:
+    print(f"\nTotal catalog items: {len(catalog)}")
+
+    for index, item in enumerate(catalog, 1):
+
+        if not isinstance(item, dict):
+            continue
 
         slug = item.get("slug")
 
-        if not slug or slug in seen:
+        if not slug:
             continue
+
+        if slug in seen:
+            continue
+
+        print(
+            f"\n[{index}/{len(catalog)}] Fetching: {slug}"
+        )
 
         details = get_channel_details(slug)
 
         if details is None:
+
             failed.append(slug)
-            print(f"Failed: {slug}")
+
+            print(f"Details unavailable: {slug}")
+
             continue
 
         title = (
@@ -172,25 +272,35 @@ def collect_channels():
 
         stream_url = extract_stream(details)
 
-        channels.append({
+        channel = {
             "id": str(channel_id),
-            "slug": slug,
+            "slug": str(slug),
             "title": str(title),
             "logo": str(logo),
             "access_level": str(access_level),
             "stream_url": str(stream_url),
-        })
+        }
 
+        channels.append(channel)
         seen.add(slug)
 
         print(f"Added: {title}")
 
+        if not stream_url:
+            print(f"Warning: Stream URL missing for {title}")
+
         time.sleep(DELAY)
 
+    print("\nCollection summary:")
+    print(f"Successful: {len(channels)}")
+    print(f"Failed details: {len(failed)}")
+
     if failed:
+        print("Failed slugs:", ", ".join(failed[:30]))
+
+    if not channels:
         raise RuntimeError(
-            f"{len(failed)} channel details failed. "
-            "Old output files will be preserved."
+            "No channels collected. Old output files preserved."
         )
 
     return channels
@@ -212,9 +322,10 @@ def generate_m3u(channels):
 
         title = ch["title"].replace('"', "'")
         logo = ch["logo"].replace('"', "%22")
+        channel_id = ch["id"].replace('"', "'")
 
         lines.append(
-            f'#EXTINF:-1 tvg-id="{ch["id"]}" '
+            f'#EXTINF:-1 tvg-id="{channel_id}" '
             f'tvg-name="{title}" '
             f'tvg-logo="{logo}" '
             f'group-title="♥️AYNA♥️",'
@@ -245,50 +356,64 @@ def save_files(channels):
     temp_json = JSON_FILE + ".tmp"
 
     try:
-        with open(temp_m3u, "w", encoding="utf-8") as file:
+
+        with open(
+            temp_m3u,
+            "w",
+            encoding="utf-8"
+        ) as file:
             file.write(m3u_data)
 
-        with open(temp_json, "w", encoding="utf-8") as file:
+        with open(
+            temp_json,
+            "w",
+            encoding="utf-8"
+        ) as file:
             file.write(json_data)
 
         os.replace(temp_json, JSON_FILE)
         os.replace(temp_m3u, M3U_FILE)
 
     finally:
+
         for path in (temp_m3u, temp_json):
+
             if os.path.exists(path):
                 os.remove(path)
 
-    print(f"M3U saved: {M3U_FILE}")
+    print(f"\nM3U saved: {M3U_FILE}")
     print(f"JSON saved: {JSON_FILE}")
 
 
 def main():
 
-    print("=" * 45)
-    print("       AYNAOTT LIVE TV SCRAPER")
-    print("=" * 45)
+    print("=" * 50)
+    print("          AYNAOTT LIVE TV SCRAPER")
+    print("=" * 50)
+
+    print("Starting catalog collection...")
 
     channels = collect_channels()
 
-    if not channels:
-        raise RuntimeError(
-            "No channels found. Existing files preserved."
-        )
-
     save_files(channels)
 
-    print("=" * 45)
+    print("=" * 50)
     print(f"Total Channels: {len(channels)}")
     print("Group Title: ♥️AYNA♥️")
     print("PAID suffix: Disabled")
+    print("Original Logo: Preserved")
+    print("Auto Update: Enabled")
     print("Update completed!")
-    print("=" * 45)
+    print("=" * 50)
 
 
 if __name__ == "__main__":
+
     try:
         main()
+
     except Exception as error:
-        print(f"UPDATE FAILED: {error}")
+
+        print(f"\nUPDATE FAILED: {error}")
+
         raise
