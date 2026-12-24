@@ -1,0 +1,41 @@
+
+name: Moyna M3U Auto Update
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run Playlist Updater
+        run: python scrape.py
+
+      - name: Commit and Push Changes
+        run: |
+          git config user.name "GitHub Actions"
+          git config user.email "action@github.com"
+
+          git add output/moynatt.m3u
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Auto Update Moyna M3U"
+            git push
+          else
+            echo "No changes found"
+          fi
