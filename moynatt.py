@@ -23,6 +23,12 @@ OUTPUT_DIR = "output"
 M3U_FILE = os.path.join(OUTPUT_DIR, "moynatt.m3u")
 JSON_FILE = os.path.join(OUTPUT_DIR, "aynaott_live.json")
 
+MAX_RETRIES = 3
+DELAY = 0.4
+
+session = requests.Session()
+session.headers.update(HEADERS)
+
 
 def timestamp():
     return datetime.now(timezone.utc).strftime(
@@ -31,22 +37,19 @@ def timestamp():
 
 
 def get_json(url):
-    try:
-        response = requests.get(
-            url,
-            headers=HEADERS,
-            timeout=30
-        )
-        response.raise_for_status()
-        return response.json()
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = session.get(url, timeout=30)
+            response.raise_for_status()
+            return response.json()
 
-    except requests.RequestException as error:
-        print(f"Request error: {error}")
-        return None
+        except (requests.RequestException, ValueError) as error:
+            print(
+                f"Request failed ({attempt + 1}/{MAX_RETRIES}): {error}"
+            )
+            time.sleep(2)
 
-    except ValueError:
-        print(f"Invalid JSON: {url}")
-        return None
+    return None
 
 
 def get_catalog():
@@ -61,52 +64,51 @@ def get_catalog():
 
         data = get_json(url)
 
-        if not data:
-            break
+        if data is None:
+            raise RuntimeError(
+                f"Catalog API failed on page {page}"
+            )
 
         items = data.get("data", [])
 
         if isinstance(items, dict):
             items = items.get("data", [])
 
+        if not isinstance(items, list):
+            raise RuntimeError("Invalid catalog response")
+
         if not items:
             break
 
         channels.extend(items)
 
-        print(
-            f"Page {page}: "
-            f"{len(items)} channels found"
-        )
+        print(f"Page {page}: {len(items)} channels")
 
         if len(items) < 100:
             break
 
         page += 1
-        time.sleep(0.5)
+        time.sleep(DELAY)
 
     return channels
 
 
 def get_channel_details(slug):
-    url = (
-        f"{BASE_URL}/api/v5/browse/live-tvs/{slug}"
-    )
+    url = f"{BASE_URL}/api/v5/browse/live-tvs/{slug}"
 
     data = get_json(url)
 
-    if not data:
-        return {}
+    if data is None:
+        return None
 
     result = data.get("data", data)
 
     if isinstance(result, dict):
         nested = result.get("data")
-
         if isinstance(nested, dict):
             result = nested
 
-    return result if isinstance(result, dict) else {}
+    return result if isinstance(result, dict) else None
 
 
 def extract_stream(details):
@@ -115,21 +117,32 @@ def extract_stream(details):
     if isinstance(stream, dict):
         return stream.get("url") or ""
 
+    if isinstance(stream, str):
+        return stream
+
     return ""
 
 
 def collect_channels():
+
     catalog = get_catalog()
     channels = []
+    seen = set()
+    failed = []
 
     for item in catalog:
 
         slug = item.get("slug")
 
-        if not slug:
+        if not slug or slug in seen:
             continue
 
         details = get_channel_details(slug)
+
+        if details is None:
+            failed.append(slug)
+            print(f"Failed: {slug}")
+            continue
 
         title = (
             details.get("title")
@@ -143,7 +156,6 @@ def collect_channels():
             or slug
         )
 
-        # Keep the original logo supplied by the API.
         logo = (
             details.get("logo")
             or details.get("thumbnail")
@@ -166,12 +178,20 @@ def collect_channels():
             "title": str(title),
             "logo": str(logo),
             "access_level": str(access_level),
-            "stream_url": stream_url,
+            "stream_url": str(stream_url),
         })
+
+        seen.add(slug)
 
         print(f"Added: {title}")
 
-        time.sleep(0.3)
+        time.sleep(DELAY)
+
+    if failed:
+        raise RuntimeError(
+            f"{len(failed)} channel details failed. "
+            "Old output files will be preserved."
+        )
 
     return channels
 
@@ -215,24 +235,29 @@ def save_files(channels):
 
     m3u_data = generate_m3u(channels)
 
-    with open(
-        M3U_FILE,
-        "w",
-        encoding="utf-8"
-    ) as file:
-        file.write(m3u_data)
+    json_data = json.dumps(
+        channels,
+        ensure_ascii=False,
+        indent=2
+    )
 
-    with open(
-        JSON_FILE,
-        "w",
-        encoding="utf-8"
-    ) as file:
-        json.dump(
-            channels,
-            file,
-            ensure_ascii=False,
-            indent=2
-        )
+    temp_m3u = M3U_FILE + ".tmp"
+    temp_json = JSON_FILE + ".tmp"
+
+    try:
+        with open(temp_m3u, "w", encoding="utf-8") as file:
+            file.write(m3u_data)
+
+        with open(temp_json, "w", encoding="utf-8") as file:
+            file.write(json_data)
+
+        os.replace(temp_json, JSON_FILE)
+        os.replace(temp_m3u, M3U_FILE)
+
+    finally:
+        for path in (temp_m3u, temp_json):
+            if os.path.exists(path):
+                os.remove(path)
 
     print(f"M3U saved: {M3U_FILE}")
     print(f"JSON saved: {JSON_FILE}")
@@ -247,9 +272,9 @@ def main():
     channels = collect_channels()
 
     if not channels:
-        print("No channels found.")
-        print("Existing output files will be kept.")
-        return
+        raise RuntimeError(
+            "No channels found. Existing files preserved."
+        )
 
     save_files(channels)
 
@@ -262,4 +287,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        print(f"UPDATE FAILED: {error}")
+        raise
